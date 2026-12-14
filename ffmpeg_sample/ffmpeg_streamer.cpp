@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <string.h>
 
 #define __STDC_CONSTANT_MACROS
 
@@ -22,23 +23,23 @@ extern "C"
 #endif
 #endif
 
-int streamer()
+static int streamer(const char *in_filename, const char *out_filename)
 {
     AVOutputFormat *ofmt = NULL;
     AVFormatContext *ifmt_ctx = NULL, *ofmt_ctx = NULL;
     AVPacket pkt;
-    const char *in_filename, *out_filename;
     int ret, i;
     int video_index = -1;
     int frame_index = 0;
     int64_t start_time = 0;
 
-    //in_filename = "cuc_ieschool.flv";
-    in_filename = "E:\html\Cd1.mp4";
-    out_filename = "rtmp://192.168.116.132:1935/hls/stream";
-
     av_register_all();
-    avformat_network_init();
+    ret = avformat_network_init();
+    if (ret < 0)
+    {
+        fprintf(stderr, "Could not initialize FFmpeg network support.\n");
+        return ret;
+    }
 
     if ((ret = avformat_open_input(&ifmt_ctx, in_filename, 0, 0)) < 0)
     {
@@ -58,6 +59,12 @@ int streamer()
             video_index = i;
             break;
         }
+    }
+    if (video_index < 0)
+    {
+        fprintf(stderr, "Input does not contain a video stream.\n");
+        ret = AVERROR_STREAM_NOT_FOUND;
+        goto end;
     }
     av_dump_format(ifmt_ctx, 0, in_filename, 0);
 
@@ -94,7 +101,7 @@ int streamer()
     }
 
     av_dump_format(ofmt_ctx, 0, out_filename, 1);
-    if (!(ofmt_ctx->flags & AVFMT_NOFILE))
+    if (!(ofmt->flags & AVFMT_NOFILE))
     {
         ret = avio_open(&ofmt_ctx->pb, out_filename, AVIO_FLAG_WRITE);
         if (ret < 0)
@@ -112,14 +119,9 @@ int streamer()
     }
 
     start_time = av_gettime();
-    while (1)
+    while ((ret = av_read_frame(ifmt_ctx, &pkt)) >= 0)
     {
         AVStream *in_stream, *out_stream;
-        ret = av_read_frame(ifmt_ctx, &pkt);
-        if (ret < 0)
-        {
-            break;
-        }
         if (pkt.pts == AV_NOPTS_VALUE)
         {
             AVRational time_base1 = ifmt_ctx->streams[video_index]->time_base;
@@ -157,29 +159,41 @@ int streamer()
         }
         //ret = av_write_frame(ofmt_ctx, &pkt);
         ret = av_interleaved_write_frame(ofmt_ctx, &pkt);
+        av_free_packet(&pkt);
 
         if (ret < 0) {
-            printf("Error muxing packet\n");
-            break;
+            fprintf(stderr, "Error muxing packet.\n");
+            goto end;
         }
-
-        av_free_packet(&pkt);
     }
-    av_write_trailer(ofmt_ctx);
+    if (ret == AVERROR_EOF)
+        ret = av_write_trailer(ofmt_ctx);
 end:
     avformat_close_input(&ifmt_ctx);
-    /* close output */
-    if (ofmt_ctx && !(ofmt->flags & AVFMT_NOFILE))
-        avio_close(ofmt_ctx->pb);
-    avformat_free_context(ofmt_ctx);
-    if (ret < 0 && ret != AVERROR_EOF) {
-        printf("Error occurred.\n");
-        return -1;
+    if (ofmt_ctx && ofmt_ctx->pb && !(ofmt->flags & AVFMT_NOFILE))
+    {
+        const int close_ret = avio_closep(&ofmt_ctx->pb);
+        if (ret >= 0)
+            ret = close_ret;
     }
-    return 0;
+    avformat_free_context(ofmt_ctx);
+    avformat_network_deinit();
+    if (ret < 0)
+        fprintf(stderr, "Streaming failed (%d).\n", ret);
+    return ret;
 }
 
 int main(int argc, char **argv)
 {
-    streamer();
+    if (argc != 3 || argv[1][0] == '\0' || argv[2][0] == '\0')
+    {
+        fprintf(stderr, "Usage: %s <input-video> <output.flv or rtmp://URL>\n", argv[0]);
+        return 2;
+    }
+    if (strcmp(argv[1], argv[2]) == 0)
+    {
+        fprintf(stderr, "Use a different path for the output.\n");
+        return 2;
+    }
+    return streamer(argv[1], argv[2]) < 0 ? 1 : 0;
 }
